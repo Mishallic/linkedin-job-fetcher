@@ -23,6 +23,8 @@ from pathlib import Path
 import requests
 from bs4 import BeautifulSoup
 
+from checker import SlowDown
+
 SEARCH_URL = "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
 JOB_URL = "https://www.linkedin.com/jobs/view/{}/"
 HEADERS = {
@@ -68,11 +70,12 @@ def parse_jobs(html):
     return jobs
 
 
-def build_params(keywords, location="", posted_within="15m", work_types=None):
+def build_params(keywords, location="", posted_within="15m", work_types=None, seconds=None):
+    """Search parameters. seconds (how far back to look) overrides posted_within."""
     params = {
         "keywords": keywords,
         "location": location,
-        "f_TPR": POSTED_WITHIN[posted_within],
+        "f_TPR": f"r{int(seconds)}" if seconds else POSTED_WITHIN[posted_within],
         "sortBy": "DD",  # newest first
     }
     if work_types:
@@ -84,22 +87,30 @@ def search_label(keywords, location=""):
     return f"{keywords} @ {location}" if location else keywords
 
 
-def fetch_page(session, params, retries=4):
-    for attempt in range(retries):
-        response = session.get(SEARCH_URL, params=params, timeout=20)
-        if response.status_code == 200:
-            return response.text
-        # LinkedIn answers 400 once you page past the last result.
-        if response.status_code == 400 and params.get("start", 0) > 0:
-            return ""
-        # 429 = rate limited, 999 = LinkedIn's bot block; back off and retry.
-        if response.status_code in (429, 999) or response.status_code >= 500:
-            wait = 30 * 2 ** attempt
-            log(f"LinkedIn returned HTTP {response.status_code}; retrying in {wait}s")
-            time.sleep(wait)
-            continue
-        response.raise_for_status()
-    raise RuntimeError(f"gave up after {retries} attempts (last HTTP {response.status_code})")
+def fetch_page(session, params):
+    """One request for one results page: its HTML, or "" past the last page.
+
+    Raises SlowDown when LinkedIn asks for fewer requests (429, or 999, its bot block). It is not
+    retried here: asking again straight away only keeps the limit in place, so callers wait.
+    """
+    response = session.get(SEARCH_URL, params=params, timeout=20)
+    if response.status_code == 200:
+        return response.text
+    # LinkedIn answers 400 once you page past the last result.
+    if response.status_code == 400 and params.get("start", 0) > 0:
+        return ""
+    if response.status_code in (429, 999):
+        raise SlowDown()
+    raise RuntimeError(f"LinkedIn returned HTTP {response.status_code}")
+
+
+def page_reader(session):
+    """fetch_page(search, seconds, start) for checker.tick: one page's jobs, or None past the end."""
+    def read(search, seconds, start):
+        params = build_params(search.keywords, search.location, seconds=seconds)
+        html = fetch_page(session, {**params, "start": start})
+        return parse_jobs(html) if html else None
+    return read
 
 
 def fetch_new_jobs(session, params, seen):
@@ -135,10 +146,41 @@ def save_seen(path, seen):
     tmp.replace(path)
 
 
+def repair_csv(path):
+    """Rewrite a jobs file whose header lacks the "search" column.
+
+    Files started before that column existed kept their old header while later rows were
+    written with it, so every later row was read one column off. Rows with the old layout
+    get an empty search. Returns how many rows were rewritten.
+    """
+    try:
+        with path.open(newline="", encoding="utf-8-sig") as f:
+            rows = list(csv.reader(f))
+    except FileNotFoundError:
+        return 0
+    if not rows or rows[0] == CSV_FIELDS:
+        return 0
+    old = rows[0]
+    fixed = []
+    for row in rows[1:]:
+        if len(row) == len(CSV_FIELDS):
+            fixed.append(dict(zip(CSV_FIELDS, row)))
+        elif len(row) == len(old):
+            fixed.append({"search": "", **dict(zip(old, row))})
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows({k: r.get(k, "") for k in CSV_FIELDS} for r in fixed)
+    tmp.replace(path)
+    return len(fixed)
+
+
 def append_csv(path, jobs, found_at, search=""):
+    repair_csv(path)
     is_new_file = not path.exists()
     with path.open("a", newline="", encoding="utf-8-sig") as f:
-        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
         if is_new_file:
             writer.writeheader()
         for job in jobs:
@@ -197,6 +239,8 @@ def main():
         while True:
             try:
                 new_jobs = fetch_new_jobs(session, params, seen)
+            except SlowDown:
+                log("LinkedIn asked to slow down; trying again at the next check.")
             except (requests.RequestException, RuntimeError) as exc:
                 log(f"Fetch failed: {exc}")
             else:

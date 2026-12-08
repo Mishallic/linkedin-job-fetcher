@@ -2,6 +2,7 @@
 settings.json
 mobile.json
 searches.json
+checker_state.json
 seen_jobs.json
 jobs.csv
 *.tmp
