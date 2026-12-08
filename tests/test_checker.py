@@ -30,7 +30,9 @@ class FakeLinkedIn:
 
 
 def make_state(*labels, last_check=T0):
-    return State(searches=[Search(label, "", last_check=last_check) for label in labels])
+    """LinkedIn only: the boards and sites have their own tests."""
+    return State(searches=[Search(label, "", last_check=last_check) for label in labels],
+                 remote_on=False, sites_on=False)
 
 
 def run(state, linkedin, until, start=T0, messaging=False):
@@ -223,7 +225,8 @@ class SavedStateTest(unittest.TestCase):
         self.assertEqual(Search.from_dict(search.to_dict(), T0 + 99), search)
 
     def test_globals_round_trip(self):
-        state = State(last_linkedin_at=T0, paused_until=T0 + PAUSE, alert_queue=jobs(1))
+        state = State(last_linkedin_at=T0, paused_until=T0 + PAUSE, alert_queue=jobs(1), jooble_key="K",
+                      board_checks={"Jobicy": T0}, rounds=[{"started_at": T0}])
         copy = State()
         copy.load_globals(state.globals_dict())
         self.assertEqual(copy.globals_dict(), state.globals_dict())

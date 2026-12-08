@@ -68,7 +68,7 @@ def simulate_old(linkedin):
 
 def simulate_new(linkedin):
     found = {}
-    state = State(searches=[Search(label, last_check=T0) for label in SEARCHES])
+    state = State(searches=[Search(label, last_check=T0) for label in SEARCHES], remote_on=False, sites_on=False)
     now = T0
     while now < T0 + DAY:
         if is_open(now):

@@ -1,7 +1,8 @@
 """Send a batch of new jobs to yourself by email (SMTP) and/or WhatsApp (CallMeBot).
 
-Each job is a dict from linkedin_jobs.parse_jobs plus a "search" key naming the
-search that found it.
+Each job is a dict from linkedin_jobs.parse_jobs or sources.py, with a "search" key naming the
+search that found it and a "source" naming the site. Jobs from the remote boards and job sites
+name their source, as the boards' terms ask.
 """
 
 import re
@@ -37,7 +38,13 @@ def group_by_search(jobs):
 
 
 def headline(jobs):
-    return f"{len(jobs)} new LinkedIn job{'' if len(jobs) == 1 else 's'}"
+    return f"{len(jobs)} new job{'' if len(jobs) == 1 else 's'}"
+
+
+def via(job):
+    """" (via Remotive)" for a job from anywhere but LinkedIn."""
+    source = job.get("source") or "LinkedIn"
+    return "" if source == "LinkedIn" else f" (via {source})"
 
 
 def build_email(settings, jobs):
@@ -52,10 +59,11 @@ def build_email(settings, jobs):
         text.append(search)
         html.append(f"<h3 style='margin:18px 0 6px'>{escape(search)}</h3><ul style='padding-left:18px'>")
         for job in group:
-            text.append(f"- {job['title']} - {job['company']} ({job['location']})\n  {job['url']}")
+            text.append(f"- {job['title']} - {job['company']} ({job['location']}){via(job)}\n  {job['url']}")
             html.append(
                 f"<li style='margin-bottom:6px'><a href='{escape(job['url'])}'>{escape(job['title'])}</a>"
-                f"<br>{escape(job['company'])} <span style='color:#666'>&middot; {escape(job['location'])}</span></li>")
+                f"<br>{escape(job['company'])} <span style='color:#666'>&middot; {escape(job['location'])}"
+                f"{escape(via(job))}</span></li>")
         text.append("")
         html.append("</ul>")
     html.append("</div>")
@@ -86,7 +94,7 @@ def build_whatsapp_text(jobs):
             break
         lines.append(f"\n*{search}*")
         for job in group[:WHATSAPP_MAX_JOBS - shown]:
-            lines.append(f"- {job['title']} @ {job['company']}\n{job['url']}")
+            lines.append(f"- {job['title']} @ {job['company']}{via(job)}\n{job['url']}")
             shown += 1
     if len(jobs) > shown:
         lines.append(f"\n...and {len(jobs) - shown} more in the app.")
