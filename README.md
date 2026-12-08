@@ -1,6 +1,7 @@
 # LinkedIn Job Fetcher
 
 [![Android](https://github.com/Mishallic/linkedin-job-fetcher/actions/workflows/android.yml/badge.svg)](https://github.com/Mishallic/linkedin-job-fetcher/actions/workflows/android.yml)
+[![Desktop](https://github.com/Mishallic/linkedin-job-fetcher/actions/workflows/desktop.yml/badge.svg)](https://github.com/Mishallic/linkedin-job-fetcher/actions/workflows/desktop.yml)
 
 Watches your LinkedIn job searches and tells you about new and reposted jobs soon after
 they're posted. It uses LinkedIn's public, logged-out job search, so it needs no LinkedIn
@@ -11,7 +12,7 @@ There are three versions of it:
 | Version | Where it runs | How it tells you |
 | --- | --- | --- |
 | **Job Watch** ([`android/`](android)) | Android phone: each LinkedIn search every 5 minutes, plus remote job boards and job sites | Phone notification, plus optional email and WhatsApp |
-| **Desktop app** (`jobs_ui.py`) | Windows PC, while the window is open | Email and WhatsApp; a phone page over Wi-Fi |
+| **Desktop app** (`jobs_ui.py`) | Windows PC, while the window is open: each LinkedIn search every 5 minutes | Email and WhatsApp; a phone page over Wi-Fi |
 | **iPhone script** ([`iphone/Jobs.js`](iphone/Jobs.js)) | iPhone, in the free Scriptable app, when iOS allows | iPhone notification, plus optional WhatsApp |
 
 Each check reads every page of results posted since the previous check (plus a 5-minute
@@ -102,9 +103,27 @@ python jobs_ui.py                                    # window with searches, job
 python linkedin_jobs.py -k "data analyst" -l "Dubai" # or a single search in the console
 ```
 
+The desktop app asks LinkedIn the same way Job Watch does (the rules live in
+[`checker.py`](checker.py)): one search a minute at most, up to 5 searches, so each comes round
+every 5 minutes. Each check reads everything posted since that search's last check, up to a day
+back, so jobs posted while the PC was off or the window closed are found when it opens again. If
+LinkedIn asks to slow down, it's left alone for 10 minutes (**Check now** can try again after a
+minute). Email and WhatsApp go at most every 10 minutes, all together, or at once after
+**Check now**.
+
 Email uses SMTP (for Gmail, an App Password); WhatsApp uses the free CallMeBot service.
-The files it writes while running (`settings.json`, `searches.json`, `jobs.csv`, and so on)
-hold passwords and personal data and are kept out of git.
+The files it writes while running (`settings.json`, `searches.json`, `checker_state.json`,
+`jobs.csv`, and so on) hold passwords and personal data and are kept out of git.
+
+**Tests** (no network needed):
+
+```
+python -m unittest discover -s tests
+```
+
+They run the checks on a simulated clock against a fake LinkedIn, including a simulated day that
+compares how soon jobs are found, and how many are missed, before and after this schedule.
+GitHub Actions runs them on every push and pull request.
 
 ## iPhone script
 
@@ -116,8 +135,8 @@ iOS decides how often those run.
 
 - LinkedIn limits how often one internet connection can use its job search (HTTP 429).
   Job Watch asks for one search a minute at most, and after a refusal leaves LinkedIn
-  alone for 10 minutes. The desktop app and the iPhone script stop the current round after one
-  request and try again at the next check.
+  alone for 10 minutes; the desktop app does the same. The iPhone script stops the current round
+  after one request and tries again at the next check.
 - Use "City, Country" for locations. "Jordan" on its own is read by LinkedIn as Danville, PA,
   so use "Amman, Jordan".
 - LinkedIn's terms don't allow automated scraping. This is meant for light personal use.
