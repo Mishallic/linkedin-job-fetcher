@@ -1,12 +1,14 @@
 """Simple desktop UI for linkedin_jobs.py.
 
-Add as many searches (position + location) as you like; each one is checked
-for new LinkedIn postings every 10 minutes. New jobs appear at the top of the
-list, highlighted, and are also saved to jobs.csv. Double-click a job to open
-it in your browser. Searches are remembered between runs.
+Add up to five searches (position + location). LinkedIn is asked about one
+search a minute at most, so each search comes round every 5 minutes, and each
+check reads everything posted since that search's last one, even across
+restarts (see checker.py). New jobs appear at the top of the list, highlighted,
+and are also saved to jobs.csv. Double-click a job to open it in your browser.
+Searches are remembered between runs.
 
-Click "Notifications..." to also get each round's new jobs by email and/or
-WhatsApp (settings are saved in settings.json next to this file).
+Click "Notifications..." to also get new jobs by email and/or WhatsApp, at most
+every 10 minutes (settings are saved in settings.json next to this file).
 
 Click "Phone..." for a QR code that opens the phone version (served by
 mobile_server.py over your Wi-Fi) on your iPhone.
@@ -20,25 +22,24 @@ import json
 import queue
 import sys
 import threading
+import time
 import tkinter as tk
 import webbrowser
-from datetime import datetime, timedelta
+from datetime import datetime
 from tkinter import messagebox, ttk
 
 import qrcode
 import requests
 
+import checker
 import mobile_server
-from linkedin_jobs import (HEADERS, HERE, append_csv, build_params, fetch_new_jobs,
-                           load_seen, save_seen, search_label)
+from checker import MAX_SEARCHES, Search, State, clock_text, next_tick_at, tick
+from linkedin_jobs import HEADERS, HERE, append_csv, load_seen, page_reader, repair_csv, save_seen
 from notify import DEFAULT_SETTINGS, send_enabled
 
-INTERVAL_MINUTES = 10
-# Each check reads every job posted or reposted in the last 15 minutes. The 5-minute
-# overlap catches jobs LinkedIn lists late; jobs already sent are skipped, so no repeats.
-POSTED_WITHIN = "15m"
 HISTORY_ROWS = 500
 SEARCHES_FILE = HERE / "searches.json"
+STATE_FILE = HERE / "checker_state.json"  # LinkedIn's spacing and pause, and jobs waiting for a message
 JOBS_FILE = HERE / "jobs.csv"
 SEEN_FILE = HERE / "seen_jobs.json"
 SETTINGS_FILE = HERE / "settings.json"
@@ -50,20 +51,18 @@ SAMPLE_JOB = {"job_id": "0", "title": "Test job - your notifications work!", "co
 class JobsApp:
     def __init__(self, root):
         self.root = root
-        self.searches = self.load_searches()
         self.settings = self.load_settings()
-        self.seen = load_seen(SEEN_FILE)  # only touched by the worker thread after this
-        self.todo = queue.Queue()  # searches waiting to be fetched
-        self.done = queue.Queue()  # (search, jobs, found_at, error) back from the worker
+        # The checks' state belongs to the worker thread once it starts; the window learns of
+        # changes through self.done and asks for them through self.commands.
+        self.state = self.load_state()
+        self.commands = queue.Queue()  # ("add", Search) / ("delete", labels) / ("check", None) for the worker
+        self.done = queue.Queue()  # (TickResult or None, [(label, status, found)], next tick) from the worker
         self.ui_calls = queue.Queue()  # callables from background threads, run on the UI thread
-        self.pending = set()
-        self.batch = []  # new jobs from the current round, sent once every search has finished
         self.job_data = {}  # job_id -> what the jobs list shows, for the phone page
-        self.after_id = None
 
         self.build_ui()
         self.load_history()
-        for search in self.searches:
+        for search in self.state.searches:
             self.add_search_row(search)
 
         try:
@@ -72,7 +71,6 @@ class JobsApp:
             self.phone_url, self.phone_error = None, str(exc)
 
         threading.Thread(target=self.worker, daemon=True).start()
-        self.check_all()
         self.poll_results()
 
     # ---------- layout ----------
@@ -113,8 +111,11 @@ class JobsApp:
         ttk.Button(buttons, text="Phone...", command=self.open_phone).pack(side="left", padx=6)
         self.notify_var = tk.StringVar(value=self.describe_notifications())
         ttk.Label(buttons, textvariable=self.notify_var).pack(side="left", padx=10)
-        self.next_check_var = tk.StringVar()
+        self.next_check_var = tk.StringVar(value="Starting...")
         ttk.Label(buttons, textvariable=self.next_check_var).pack(side="right")
+        self.message_var = tk.StringVar(value="LinkedIn gets one search a minute; each search comes round "
+                                              f"every {checker.INTERVAL // 60} minutes.")
+        ttk.Label(searches, textvariable=self.message_var, foreground="#555").pack(anchor="w", pady=(6, 0))
 
         jobs = ttk.LabelFrame(self.root, text="Jobs (double-click to open)", padding=8)
         jobs.pack(fill="both", expand=True, padx=10, pady=(0, 10))
@@ -150,21 +151,22 @@ class JobsApp:
         self.location_entry.delete(0, "end")
 
     def create_search(self, keywords, location):
-        """Add a search and check it right away. Returns an error message, or None."""
-        search = {"keywords": keywords.strip(), "location": location.strip()}
-        if not search["keywords"]:
+        """Add a search and check it as soon as LinkedIn may be asked. Returns an error message, or None."""
+        search = Search(keywords.strip(), location.strip(), last_check=time.time())
+        if not search.keywords:
             return "Enter a position to search for."
-        if self.search_tree.exists(search_label(**search)):
+        if self.search_tree.exists(search.label):
             return "That search is already in the list."
-        self.searches.append(search)
-        self.save_searches()
+        if len(self.search_tree.get_children()) >= MAX_SEARCHES:
+            return (f"The app takes at most {MAX_SEARCHES} searches, so each one is checked every "
+                    f"{checker.INTERVAL // 60} minutes. Remove one first.")
         self.add_search_row(search)
-        self.enqueue(search)
+        self.commands.put(("add", search))
         return None
 
     def add_search_row(self, search):
-        self.search_tree.insert("", "end", iid=search_label(**search), values=(
-            search["keywords"], search["location"] or "Anywhere", "Waiting", 0))
+        self.search_tree.insert("", "end", iid=search.label, values=(
+            search.keywords, search.location or "Anywhere", search.status, search.found))
 
     def remove_search(self):
         self.delete_searches(self.search_tree.selection())
@@ -174,79 +176,92 @@ class JobsApp:
         if not labels:
             return
         self.search_tree.delete(*labels)
-        self.searches = [s for s in self.searches if search_label(**s) not in labels]
-        self.save_searches()
-
-    def load_searches(self):
-        try:
-            return json.loads(SEARCHES_FILE.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return []
-
-    def save_searches(self):
-        SEARCHES_FILE.write_text(json.dumps(self.searches, indent=2), encoding="utf-8")
+        self.commands.put(("delete", labels))
 
     # ---------- checking ----------
 
-    def check_all(self):
-        """Queue every search now, then schedule the next round."""
-        if self.after_id:
-            self.root.after_cancel(self.after_id)
-        for search in self.searches:
-            self.enqueue(search)
-        next_check = datetime.now() + timedelta(minutes=INTERVAL_MINUTES)
-        self.next_check_var.set(f"Checks every {INTERVAL_MINUTES} min. Next: {next_check:%H:%M}")
-        self.after_id = self.root.after(INTERVAL_MINUTES * 60_000, self.check_all)
+    @staticmethod
+    def load_state():
+        now = time.time()
+        try:
+            saved = json.loads(SEARCHES_FILE.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            saved = []
+        state = State(searches=[Search.from_dict(s, now) for s in saved][:MAX_SEARCHES], seen=load_seen(SEEN_FILE))
+        try:
+            state.load_globals(json.loads(STATE_FILE.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            pass
+        return state
 
-    def enqueue(self, search):
-        label = search_label(**search)
-        if label in self.pending:
-            return
-        self.pending.add(label)
-        self.search_tree.set(label, "status", "Checking...")
-        self.todo.put(search)
+    def save_state(self):
+        write_json(SEARCHES_FILE, [s.to_dict() for s in self.state.searches])
+        write_json(STATE_FILE, self.state.globals_dict())
+        save_seen(SEEN_FILE, self.state.seen)
+
+    def check_all(self):
+        """"Check now": the next search at once, unless LinkedIn was asked less than a minute ago."""
+        self.commands.put(("check", None))
 
     def worker(self):
-        """Background thread: fetches one search at a time so the window never freezes."""
+        """Background thread: runs each tick when it's due, or when the window asks, so the window
+        never waits on LinkedIn. It alone touches self.state."""
         session = requests.Session()
         session.headers.update(HEADERS)
+        read = page_reader(session)
+        self.publish(None)
         while True:
-            search = self.todo.get()
-            found_at = f"{datetime.now():%Y-%m-%d %H:%M}"
+            now = time.time()
             try:
-                params = build_params(search["keywords"], search["location"], POSTED_WITHIN)
-                jobs = fetch_new_jobs(session, params, self.seen)
-                if jobs:
-                    append_csv(JOBS_FILE, jobs, found_at, search_label(**search))
-                    self.seen.update(j["job_id"] for j in jobs)
-                    save_seen(SEEN_FILE, self.seen)
+                kind, arg = self.commands.get(timeout=max(0.0, next_tick_at(self.state, now) - now))
+            except queue.Empty:
+                kind, arg = "timer", None
+            force, prefer = kind != "timer", None
+            if kind == "add":
+                self.state.searches.append(arg)
+                prefer = arg.label
+            elif kind == "delete":
+                self.state.searches = [s for s in self.state.searches if s.label not in arg]
+                self.save_state()
+                self.publish(None)
+                continue
+            messaging = self.settings["email_enabled"] or self.settings["whatsapp_enabled"]
+            try:
+                result = tick(self.state, time.time(), read, force=force, prefer=prefer, messaging=messaging)
+                found_at = f"{datetime.now():%Y-%m-%d %H:%M}"
+                for label in dict.fromkeys(j["search"] for j in result.jobs):
+                    append_csv(JOBS_FILE, [j for j in result.jobs if j["search"] == label], found_at, label)
+                self.save_state()
             except Exception as exc:  # keep the worker alive whatever goes wrong
-                self.done.put((search, [], found_at, str(exc)))
-            else:
-                self.done.put((search, jobs, found_at, None))
+                result = checker.TickResult([], f"error: {exc}", f"The check stopped: {exc}", [], False)
+            self.publish(result)
+
+    def publish(self, result):
+        """Hand the window what a tick did and where every search stands (called on the worker)."""
+        rows = [(s.label, s.status, s.found) for s in self.state.searches]
+        self.done.put((result, rows, next_tick_at(self.state, time.time())))
 
     def poll_results(self):
         while True:
             try:
-                search, jobs, found_at, error = self.done.get_nowait()
+                result, rows, next_at = self.done.get_nowait()
             except queue.Empty:
                 break
-            label = search_label(**search)
-            self.pending.discard(label)
-            self.batch.extend({**job, "search": label} for job in jobs)
-            for job in reversed(jobs):  # results come newest first; keep that order on top
-                self.add_job_row(job, found_at, label, new=True)
-            if self.search_tree.exists(label):
-                checked = found_at[-5:]
-                status = f"Error at {checked}: {error}" if error else f"Checked at {checked}: {len(jobs)} new"
-                self.search_tree.set(label, "status", status)
-                total = int(self.search_tree.set(label, "found")) + len(jobs)
-                self.search_tree.set(label, "found", total)
-            if jobs:
+            for label, status, found in rows:
+                if self.search_tree.exists(label):
+                    self.search_tree.set(label, "status", status)
+                    self.search_tree.set(label, "found", found)
+            self.next_check_var.set(f"Next check: {clock_text(next_at)}")
+            if result is None:
+                continue
+            found_at = f"{datetime.now():%Y-%m-%d %H:%M}"
+            for job in reversed(result.jobs):  # results come newest first; keep that order on top
+                self.add_job_row(job, found_at, job["search"], new=True)
+            self.message_var.set(f"{datetime.now():%H:%M} {result.message}")
+            if result.jobs:
                 self.root.bell()
-        if self.batch and not self.pending:  # round finished: send everything it found at once
-            self.send_batch(self.batch)
-            self.batch = []
+            if result.send:
+                self.send_batch(result.send)
         while True:
             try:
                 self.ui_calls.get_nowait()()
@@ -278,10 +293,9 @@ class JobsApp:
     def web_state(self):
         """Everything the phone page shows, as plain data."""
         searches = []
-        for search in self.searches:
-            label = search_label(**search)
-            searches.append({"label": label, "keywords": search["keywords"],
-                             "location": search["location"] or "Anywhere",
+        for label in self.search_tree.get_children():
+            searches.append({"label": label, "keywords": str(self.search_tree.set(label, "position")),
+                             "location": str(self.search_tree.set(label, "location")),
                              "status": str(self.search_tree.set(label, "status")),
                              "found": int(self.search_tree.set(label, "found"))})
         jobs = [{**self.job_data[iid], "new": self.job_tree.tag_has("new", iid)}
@@ -384,7 +398,8 @@ class JobsApp:
         def hint(text):
             add(ttk.Label(frame, text=text, foreground="#666", wraplength=430), column=0, columnspan=2, padx=(18, 0))
 
-        add(ttk.Checkbutton(frame, text="Email me each round of new jobs", variable=fields["email_enabled"]),
+        add(ttk.Checkbutton(frame, text="Email me new jobs (at most every 10 minutes)",
+                            variable=fields["email_enabled"]),
             column=0, columnspan=2)
         field("Send to", "email_to")
         field("SMTP server", "smtp_host")
@@ -395,7 +410,7 @@ class JobsApp:
              "(myaccount.google.com/apppasswords), not your normal password.")
         add(ttk.Separator(frame), column=0, columnspan=2, pady=10, sticky="ew")
 
-        add(ttk.Checkbutton(frame, text="WhatsApp me each round of new jobs (via CallMeBot)",
+        add(ttk.Checkbutton(frame, text="WhatsApp me new jobs (via CallMeBot, at most every 10 minutes)",
                             variable=fields["whatsapp_enabled"]), column=0, columnspan=2)
         field("Your number", "whatsapp_phone")
         field("API key", "whatsapp_apikey", hidden=True)
@@ -467,6 +482,7 @@ class JobsApp:
 
     def load_history(self):
         """Show jobs found in earlier sessions (not highlighted)."""
+        repair_csv(JOBS_FILE)
         try:
             with JOBS_FILE.open(newline="", encoding="utf-8-sig") as f:
                 rows = list(csv.DictReader(f))[-HISTORY_ROWS:]
@@ -479,6 +495,13 @@ class JobsApp:
         row = self.job_tree.identify_row(event.y)
         if row:
             webbrowser.open(self.job_tree.set(row, "url"))
+
+
+def write_json(path, data):
+    """Write through a temporary file, so a crash mid-write can't leave half a file."""
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp.replace(path)
 
 
 def already_running():
