@@ -77,7 +77,29 @@ then none for 10 minutes (`SlowDownTest`).
   repaired (135 rows, every job id under `job_id`), and the timing was saved to `searches.json`
   and `checker_state.json`.
 
-## Still to do
+## Follow-up: the rest of Job Watch (PR #4)
 
-The desktop app still lacks Job Watch's remote job boards and job sites, marking jobs as new or
-read and deleting them, and the Recent checks history. They come next, in their own pull request.
+The second pull request brought over what was left:
+
+- **Remote job boards and job sites** (`sources.py`, ported from `RemoteBoards.kt`, `JobSites.kt`
+  and `Places.kt`). They're read on the same ticks as LinkedIn, side by side with its request, each
+  as often as its terms allow. Each is prepared on the tick's thread (noting its reads in the state
+  and taking a copy of what it needs) and then read on its own thread without touching the state,
+  so the reads can't race the LinkedIn request. The tests use the same saved feeds as Job Watch's.
+  A job already found on LinkedIn isn't announced again from a board or site.
+- **New and read, delete with undo** (`jobs_store.py`). The list is kept in `jobs.json`, started
+  from `jobs.csv` the first time; deleted jobs stay among the seen ids, so they don't come back.
+- **Recent checks.** Every tick is noted, and saved, when it starts and again when it ends, so
+  one cut short when the app closed shows as unfinished, and a scheduled one that started a
+  minute or more late is marked.
+- `jobs.csv` gained a `source` column. The repair now reads each row by its length, so files
+  from every earlier layout read right.
+
+Field check on 2026-12-08, in a copy of the app with the same searches: the first tick took 15 s
+and found 11 board jobs (Jobicy 7, Himalayas 3, Hacker News 1). ReliefWeb was read (0 new), and
+We Work Remotely answered "503 Application Error", which the app reported as "couldn't reach We
+Work Remotely; trying again later". The next three ticks, a minute apart, checked one LinkedIn
+search each and found 4 jobs.
+
+Left out on purpose: Job Watch's background-checks switch and its mobile-data rule are about
+phones; Delivery times is not ported yet.

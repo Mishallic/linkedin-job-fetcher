@@ -12,7 +12,7 @@ There are three versions of it:
 | Version | Where it runs | How it tells you |
 | --- | --- | --- |
 | **Job Watch** ([`android/`](android)) | Android phone: each LinkedIn search every 5 minutes, plus remote job boards and job sites | Phone notification, plus optional email and WhatsApp |
-| **Desktop app** (`jobs_ui.py`) | Windows PC, while the window is open: each LinkedIn search every 5 minutes | Email and WhatsApp; a phone page over Wi-Fi |
+| **Desktop app** (`jobs_ui.py`) | Windows PC, while the window is open: each LinkedIn search every 5 minutes, plus remote job boards and job sites | Email and WhatsApp; a phone page over Wi-Fi |
 | **iPhone script** ([`iphone/Jobs.js`](iphone/Jobs.js)) | iPhone, in the free Scriptable app, when iOS allows | iPhone notification, plus optional WhatsApp |
 
 Each check reads every page of results posted since the previous check (plus a 5-minute
@@ -111,9 +111,19 @@ LinkedIn asks to slow down, it's left alone for 10 minutes (**Check now** can tr
 minute). Email and WhatsApp go at most every 10 minutes, all together, or at once after
 **Check now**.
 
+Like Job Watch, it also reads the remote job boards and the job sites described above, each as
+often as its terms allow (the rules live in [`sources.py`](sources.py)). **Sources...** turns
+them off and takes the Jooble API key. The jobs list shows each job's source; a filled dot marks a
+new job and an empty circle a read one. Click the dot to switch it, or double-click the job to
+open it, which marks it read. Select several (Ctrl or Shift, or **Select all**) to **Mark as
+read**, **Mark as new** or **Delete** them, with **Undo** for a few seconds; deleted jobs don't
+come back. **Recent checks...** lists the last 100 checks: when each started, what started it,
+how long it took and what it found, with checks cut short or a minute or more late in red.
+The list is kept in `jobs.json`; `jobs.csv` logs every job found.
+
 Email uses SMTP (for Gmail, an App Password); WhatsApp uses the free CallMeBot service.
 The files it writes while running (`settings.json`, `searches.json`, `checker_state.json`,
-`jobs.csv`, and so on) hold passwords and personal data and are kept out of git.
+`jobs.json`, `jobs.csv`, and so on) hold passwords and personal data and are kept out of git.
 
 **Tests** (no network needed):
 
@@ -122,7 +132,9 @@ python -m unittest discover -s tests
 ```
 
 They run the checks on a simulated clock against a fake LinkedIn, including a simulated day that
-compares how soon jobs are found, and how many are missed, before and after this schedule.
+compares how soon jobs are found, and how many are missed, before and after this schedule. The
+boards and sites are tested on the same saved feeds as Job Watch's
+(`android/app/src/test/resources/remote`).
 GitHub Actions runs them on every push and pull request.
 
 ## iPhone script

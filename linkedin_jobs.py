@@ -40,7 +40,12 @@ POSTED_WITHIN = {"10m": "r600", "15m": "r900", "1h": "r3600", "24h": "r86400",
 MAX_PAGES = 100  # safety stop only; a 15-minute window is normally a single page
 # LinkedIn's f_WT filter.
 WORK_TYPES = {"onsite": "1", "remote": "2", "hybrid": "3"}
-CSV_FIELDS = ["found_at", "search", "job_id", "title", "company", "location", "posted", "url"]
+CSV_FIELDS = ["found_at", "search", "job_id", "title", "company", "location", "posted", "url", "source"]
+# The columns jobs.csv had before, by row length: rows of each are read with their own layout.
+OLD_CSV_LAYOUTS = {
+    7: ["found_at", "job_id", "title", "company", "location", "posted", "url"],
+    8: ["found_at", "search", "job_id", "title", "company", "location", "posted", "url"],
+}
 HERE = Path(__file__).resolve().parent
 
 
@@ -147,11 +152,12 @@ def save_seen(path, seen):
 
 
 def repair_csv(path):
-    """Rewrite a jobs file whose header lacks the "search" column.
+    """Rewrite a jobs file whose header isn't today's CSV_FIELDS.
 
-    Files started before that column existed kept their old header while later rows were
-    written with it, so every later row was read one column off. Rows with the old layout
-    get an empty search. Returns how many rows were rewritten.
+    appending never rewrites the header, so a file started before a column was added ("search",
+    then "source") kept its old header while later rows had the new column, and every later row
+    was read one column off. Each row is read by its length; missing columns are left empty.
+    Returns how many rows were rewritten.
     """
     try:
         with path.open(newline="", encoding="utf-8-sig") as f:
@@ -160,13 +166,8 @@ def repair_csv(path):
         return 0
     if not rows or rows[0] == CSV_FIELDS:
         return 0
-    old = rows[0]
-    fixed = []
-    for row in rows[1:]:
-        if len(row) == len(CSV_FIELDS):
-            fixed.append(dict(zip(CSV_FIELDS, row)))
-        elif len(row) == len(old):
-            fixed.append({"search": "", **dict(zip(old, row))})
+    layouts = {**OLD_CSV_LAYOUTS, len(rows[0]): rows[0], len(CSV_FIELDS): CSV_FIELDS}
+    fixed = [dict(zip(layouts[len(row)], row)) for row in rows[1:] if len(row) in layouts]
     tmp = path.with_suffix(".tmp")
     with tmp.open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")

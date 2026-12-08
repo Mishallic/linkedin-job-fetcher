@@ -81,6 +81,20 @@ class JobsFileTest(unittest.TestCase):
         self.assertEqual([(r["job_id"], r["title"], r["search"]) for r in rows],
                          [("1", "Old job", ""), ("2", "New job", "data analyst @ uae")])
 
+    def test_a_file_from_before_the_source_column_is_read_right(self):
+        self.write_mixed_file()
+        lj.repair_csv(self.path)  # now 8 columns: what the last release wrote
+        with self.path.open("r", newline="", encoding="utf-8-sig") as f:
+            rows = list(csv.reader(f))
+        rows[0] = rows[0][:8]
+        rows = [r[:8] for r in rows]
+        with self.path.open("w", newline="", encoding="utf-8-sig") as f:
+            csv.writer(f).writerows(rows)
+        lj.append_csv(self.path, [{"job_id": "3", "title": "Remote", "company": "", "location": "", "posted": "",
+                                   "url": "u3", "source": "Remotive"}], "2026-12-08 12:00", "Remote job boards")
+        self.assertEqual([(r["job_id"], r["search"], r["source"]) for r in self.read()],
+                         [("1", "", ""), ("2", "data analyst @ uae", ""), ("3", "Remote job boards", "Remotive")])
+
     def test_repair_is_done_once(self):
         self.write_mixed_file()
         lj.repair_csv(self.path)

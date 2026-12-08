@@ -11,6 +11,10 @@ posted while the app was closed or the PC asleep are still found, up to a day ba
 asks to slow down (HTTP 429 or 999), it is left alone for PAUSE seconds instead of being asked
 again; the search's window and page stay where they were, so nothing is missed.
 
+A tick also reads the remote job boards and job sites that are due (sources.py), side by side
+with LinkedIn: other sites, with limits of their own. Every tick goes into the history
+(State.rounds) when it starts and again when it ends, so one cut short shows as unfinished.
+
 Email and WhatsApp go at most every MESSAGE_GAP seconds, all together, or at once for a check
 you asked for.
 
@@ -18,8 +22,11 @@ Nothing here touches Tk, files or the network: the app passes in the time and a 
 reads one page, so the tests can run hours of checks in a moment.
 """
 
+import threading
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
+
+import sources
 
 SPACING = 60  # LinkedIn gets at most one request per this many seconds
 MAX_SEARCHES = 5
@@ -35,6 +42,13 @@ PAGE_SIZE = 10  # LinkedIn returns 10 jobs a page; a shorter page is the last on
 MAX_PAGES = 40  # safety stop only
 
 WAITING = "Waiting: LinkedIn asked to slow down"
+KEEP_ROUNDS = 100
+LATE = 60  # a timer tick starting this much after it was due ran late (the PC was asleep or busy)
+
+# What started a tick, as the history shows it.
+TRIGGER_TIMER = "Scheduled check"
+TRIGGER_CHECK_NOW = "Check now button"
+TRIGGER_ADDED = "Search added"
 
 
 class SlowDown(Exception):
@@ -89,9 +103,21 @@ class State:
     last_run: float = 0.0  # when the last tick ran
     alert_queue: list = field(default_factory=list)  # jobs waiting for the next email/WhatsApp
     last_alert_at: float = 0.0
+    rounds: list = field(default_factory=list)  # the last ticks, newest first (see start_round)
+    remote_on: bool = True  # also read the remote job boards
+    remote_last_check: float = 0.0
+    remote_status: str = ""
+    board_checks: dict = field(default_factory=dict)  # board name -> when it was last read
+    hn: dict = field(default_factory=dict)  # Hacker News's "Who is hiring?" thread and when it was looked up
+    sites_on: bool = True  # also read the job sites (ReliefWeb; Jooble with a key)
+    jooble_key: str = ""
+    site_checks: dict = field(default_factory=dict)  # "ReliefWeb", or "Jooble|search" -> when it was last read
+    site_status: dict = field(default_factory=dict)  # site -> how its last read went
 
     # What is saved between runs besides the searches (which keep their own file) and seen ids.
-    SAVED = ("last_linkedin_at", "paused_until", "last_run", "alert_queue", "last_alert_at")
+    SAVED = ("last_linkedin_at", "paused_until", "last_run", "alert_queue", "last_alert_at", "rounds",
+             "remote_on", "remote_last_check", "remote_status", "board_checks", "hn", "sites_on", "jooble_key",
+             "site_checks", "site_status")
 
     def globals_dict(self):
         return {key: getattr(self, key) for key in self.SAVED}
@@ -142,36 +168,97 @@ def ready_at(state, now, force=False):
 
 
 def next_tick_at(state, now):
-    """When the next tick should run: the next search's turn, once LinkedIn may be asked, and never
-    sooner than one spacing after the last tick. With no searches, an interval from now."""
+    """When the next tick should run: the next search's turn (once LinkedIn may be asked) or the next
+    board or site read, whichever comes first, and never sooner than one spacing after the last tick."""
     turns = [0 if s.cursor > 0 else min(s.last_try, now) + INTERVAL for s in state.searches]
-    due = max(min(turns), ready_at(state, now)) if turns else now + INTERVAL
-    return max(due, min(state.last_run, now) + SPACING, now + 1)
+    linkedin = max(min(turns), ready_at(state, now)) if turns else None
+    due = [t for t in (linkedin, sources.boards_next_due(state), sources.sites_next_due(state)) if t is not None]
+    return max(min(due, default=now + INTERVAL), min(state.last_run, now) + SPACING, now + 1)
 
 
-def tick(state, now, fetch_page, force=False, prefer=None, messaging=False):
-    """One tick: LinkedIn's next page for the search whose turn it is, if LinkedIn may be asked yet.
-    Updates state (new jobs go into seen and the alert queue) and returns what happened.
+def tick(state, now, fetch_page, force=False, prefer=None, messaging=False, http=None,
+         trigger=TRIGGER_TIMER, due=0.0, on_start=None, clock=None):
+    """One tick: LinkedIn's next page for the search whose turn it is, if LinkedIn may be asked yet,
+    and, given http, the job boards and sites that are due. Updates state (new jobs go into seen and
+    the alert queue, the tick into the history) and returns what happened.
 
     fetch_page(search, window_seconds, start) returns the page's jobs (dicts with job_id), None
     when LinkedIn says there are no more pages, or raises SlowDown. A check you asked for (force)
-    needn't wait out a slow-down pause, but still keeps the spacing."""
+    needn't wait out a slow-down pause, but still keeps the spacing. due is when a timer tick was
+    due, to see how late it ran. on_start(state) is called once the tick and its request are noted,
+    before anything is read, so they can be saved. clock() gives the time the tick ends."""
     ready = ready_at(state, now, force)
     search = next_search(state.searches, now, anyway=force, prefer=prefer) if now >= ready - TOLERANCE else None
     state.last_run = now
+    state.rounds = ([{"started_at": now, "trigger": trigger, "due_at": due, "finished_at": 0.0, "result": ""}]
+                    + state.rounds)[:KEEP_ROUNDS]
+    if search is not None:
+        # Note the request before making it, so the spacing holds whatever happens next.
+        state.last_linkedin_at = now
+        search.last_try = now
+    if on_start:
+        on_start(state)
+
+    # The boards and the sites, read side by side with LinkedIn. Each is prepared here, on this
+    # thread (noting its reads in state), and then read on its own thread without touching state.
+    reads, threads = [], []
+    if http is not None:
+        def run(name, read):
+            try:
+                reads.append(read())
+            except Exception as exc:  # a source's bug mustn't stop the check
+                reads.append(([], f"{name} failed: {exc}", lambda s: None))
+        for name, check in (("Job boards", sources.check_boards), ("Job sites", sources.check_sites)):
+            read = check(state, now, http)
+            if read is not None:
+                threads.append(threading.Thread(target=run, args=(name, read), daemon=True))
+                threads[-1].start()
     if search is None:
         paused = not force and now < min(state.paused_until, now + PAUSE) - TOLERANCE
         note, message = _no_request(state, now, ready, paused)
         jobs = []
     else:
-        # Note the request before making it, so the spacing holds whatever happens next.
-        state.last_linkedin_at = now
-        search.last_try = now
         jobs, note, message = _ask(state, search, now, fetch_page)
+    for t in threads:
+        t.join()
+
+    notes = [note]
+    for found, read_note, apply in reads:
+        apply(state)
+        if read_note:
+            notes.append(read_note)
+        for job in found:
+            dup = job.pop("_dup")
+            if job["job_id"] in state.seen or dup in state.seen:
+                continue  # the other source found it in this same tick
+            state.seen.update((job["job_id"], dup))
+            jobs.append(job)
     send = _queue(state, jobs, now, immediate=force, messaging=messaging)
     if jobs:
         message = f"{len(jobs)} new job{'' if len(jobs) == 1 else 's'}"
-    return TickResult(jobs, note, message, send, asked=search is not None)
+    finish_round(state, now, " · ".join(notes), (clock or (lambda: now))())
+    return TickResult(jobs, " · ".join(notes), message, send, asked=search is not None)
+
+
+def finish_round(state, started_at, result, finished_at):
+    for round_ in state.rounds:
+        if round_["started_at"] == started_at:
+            round_.update(finished_at=finished_at, result=result)
+
+
+def describe_round(round_, running=False):
+    """(started, trigger, took, result, late) for the history's table."""
+    started = datetime.fromtimestamp(round_["started_at"])
+    if round_["finished_at"]:
+        took = f"{max(0.0, round_['finished_at'] - round_['started_at']):.0f} s"
+        result = round_["result"]
+    elif running:
+        took, result = "running", ""
+    else:
+        took, result = "unfinished", "The app was closed before this check finished"
+    late = round_.get("due_at", 0) > 0 and round_["started_at"] - round_["due_at"] >= LATE
+    trigger = round_["trigger"] + (f" ({(round_['started_at'] - round_['due_at']) / 60:.0f} min late)" if late else "")
+    return f"{started:%Y-%m-%d %H:%M:%S}", trigger, took, result, late
 
 
 def _ask(state, search, now, fetch_page):
@@ -198,11 +285,14 @@ def _ask(state, search, now, fetch_page):
     unique = list({job["job_id"]: job for job in listed or []}.values())
     # LinkedIn sometimes answers a page past the end with the last page again.
     repeated = search.cursor > 0 and unique and all(j["job_id"] in search.last_page_ids for j in unique)
-    fresh = [] if repeated else [{**j, "search": search.label} for j in unique if j["job_id"] not in state.seen]
+    fresh = [] if repeated else [{**j, "search": search.label, "source": "LinkedIn"}
+                                 for j in unique if j["job_id"] not in state.seen]
     done = (listed is None or len(listed) < PAGE_SIZE or repeated
             or search.cursor + len(listed) >= MAX_PAGES * PAGE_SIZE)
     total = search.check_new + len(fresh)
     state.seen.update(j["job_id"] for j in fresh)
+    # So a job site doesn't announce a job already found here (see sources.py).
+    state.seen.update(sources.duplicate_key(j["title"], j["company"]) for j in fresh)
     search.found += len(fresh)
     if done:
         # The next check looks back to when this one began, so nothing posted meanwhile is missed.
