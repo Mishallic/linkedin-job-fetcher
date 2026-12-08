@@ -3,9 +3,14 @@
 Add up to five searches (position + location). LinkedIn is asked about one
 search a minute at most, so each search comes round every 5 minutes, and each
 check reads everything posted since that search's last one, even across
-restarts (see checker.py). New jobs appear at the top of the list, highlighted,
-and are also saved to jobs.csv. Double-click a job to open it in your browser.
-Searches are remembered between runs.
+restarts (see checker.py). The remote job boards and job sites are read too, each
+as often as its terms allow (see sources.py; "Sources..." turns them off).
+
+New jobs appear at the top of the list with a filled dot; a read one has an
+empty circle. Click the dot to switch it, or double-click the job to open it in
+your browser (which marks it read). Select several to mark them or delete them,
+with Undo for a few seconds. The list is kept in jobs.json; every job found is
+also logged to jobs.csv. "Recent checks..." shows the last 100 checks.
 
 Click "Notifications..." to also get new jobs by email and/or WhatsApp, at most
 every 10 minutes (settings are saved in settings.json next to this file).
@@ -16,7 +21,6 @@ mobile_server.py over your Wi-Fi) on your iPhone.
 Run:  pythonw jobs_ui.py    (or `python jobs_ui.py` to keep a console window)
 """
 
-import csv
 import ctypes
 import json
 import queue
@@ -33,19 +37,25 @@ import requests
 
 import checker
 import mobile_server
-from checker import MAX_SEARCHES, Search, State, clock_text, next_tick_at, tick
+import sources
+from checker import MAX_SEARCHES, Search, State, clock_text, describe_round, next_tick_at, tick
+from jobs_store import JobList
 from linkedin_jobs import HEADERS, HERE, append_csv, load_seen, page_reader, repair_csv, save_seen
 from notify import DEFAULT_SETTINGS, send_enabled
 
-HISTORY_ROWS = 500
 SEARCHES_FILE = HERE / "searches.json"
+JOB_LIST_FILE = HERE / "jobs.json"  # the list as shown: new or read, deleted ones gone
 STATE_FILE = HERE / "checker_state.json"  # LinkedIn's spacing and pause, and jobs waiting for a message
 JOBS_FILE = HERE / "jobs.csv"
 SEEN_FILE = HERE / "seen_jobs.json"
 SETTINGS_FILE = HERE / "settings.json"
 APP_TITLE = "LinkedIn Jobs"
 SAMPLE_JOB = {"job_id": "0", "title": "Test job - your notifications work!", "company": "LinkedIn Jobs app",
-              "location": "Anywhere", "posted": "", "url": "https://www.linkedin.com/jobs/", "search": "Test"}
+              "location": "Anywhere", "posted": "", "url": "https://www.linkedin.com/jobs/", "search": "Test",
+              "source": "LinkedIn"}
+NEW, READ = "\u25cf", "\u25cb"  # filled dot, empty circle
+UNDO_SECONDS = 8
+TRIGGERS = {"timer": checker.TRIGGER_TIMER, "check": checker.TRIGGER_CHECK_NOW, "add": checker.TRIGGER_ADDED}
 
 
 class JobsApp:
@@ -55,13 +65,21 @@ class JobsApp:
         # The checks' state belongs to the worker thread once it starts; the window learns of
         # changes through self.done and asks for them through self.commands.
         self.state = self.load_state()
-        self.commands = queue.Queue()  # ("add", Search) / ("delete", labels) / ("check", None) for the worker
-        self.done = queue.Queue()  # (TickResult or None, [(label, status, found)], next tick) from the worker
+        # ("add", Search) / ("delete", labels) / ("check", None) / ("sources", {...}) for the worker
+        self.commands = queue.Queue()
+        self.done = queue.Queue()  # (TickResult or None, snapshot dict) from the worker
         self.ui_calls = queue.Queue()  # callables from background threads, run on the UI thread
-        self.job_data = {}  # job_id -> what the jobs list shows, for the phone page
+        self.snapshot = {"rounds": list(self.state.rounds), "remote_status": self.state.remote_status,
+                         "site_status": dict(self.state.site_status), "remote_on": self.state.remote_on,
+                         "sites_on": self.state.sites_on, "jooble_key": self.state.jooble_key}
+        repair_csv(JOBS_FILE)
+        self.jobs = JobList(JOB_LIST_FILE, JOBS_FILE)  # touched only on the UI thread
+        self.undo_after = None
+        self.undone = []  # what the last Delete removed, for Undo
+        self.rounds_window = None
 
         self.build_ui()
-        self.load_history()
+        self.render_jobs()
         for search in self.state.searches:
             self.add_search_row(search)
 
@@ -109,6 +127,8 @@ class JobsApp:
         ttk.Button(buttons, text="Check now", command=self.check_all).pack(side="left", padx=6)
         ttk.Button(buttons, text="Notifications...", command=self.open_settings).pack(side="left")
         ttk.Button(buttons, text="Phone...", command=self.open_phone).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Sources...", command=self.open_sources).pack(side="left")
+        ttk.Button(buttons, text="Recent checks...", command=self.open_rounds).pack(side="left", padx=6)
         self.notify_var = tk.StringVar(value=self.describe_notifications())
         ttk.Label(buttons, textvariable=self.notify_var).pack(side="left", padx=10)
         self.next_check_var = tk.StringVar(value="Starting...")
@@ -117,20 +137,35 @@ class JobsApp:
                                               f"every {checker.INTERVAL // 60} minutes.")
         ttk.Label(searches, textvariable=self.message_var, foreground="#555").pack(anchor="w", pady=(6, 0))
 
-        jobs = ttk.LabelFrame(self.root, text="Jobs (double-click to open)", padding=8)
+        jobs = ttk.LabelFrame(self.root, padding=8,
+                              text="Jobs (double-click to open; click the dot to mark new or read)")
         jobs.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        bar = ttk.Frame(jobs)
+        bar.pack(side="bottom", fill="x", pady=(6, 0))
+        ttk.Button(bar, text="Mark as read", command=lambda: self.mark_selected(False)).pack(side="left")
+        ttk.Button(bar, text="Mark as new", command=lambda: self.mark_selected(True)).pack(side="left", padx=6)
+        ttk.Button(bar, text="Select all", command=self.select_all).pack(side="left")
+        ttk.Button(bar, text="Delete", command=self.delete_selected).pack(side="left", padx=6)
+        self.undo_button = ttk.Button(bar, text="Undo", command=self.undo_delete)
+        self.undo_var = tk.StringVar()
+        ttk.Label(bar, textvariable=self.undo_var).pack(side="left", padx=(10, 6))
+        self.count_var = tk.StringVar()
+        ttk.Label(bar, textvariable=self.count_var, foreground="#555").pack(side="right")
         self.job_tree = self.make_tree(jobs, height=15, columns=[
-            ("found", "Found", 125), ("title", "Title", 300), ("company", "Company", 190),
-            ("location", "Location", 200), ("posted", "Posted", 85), ("search", "Search", 170),
-            ("url", "", 0),
+            ("dot", "", 28), ("found", "Found", 120), ("title", "Title", 290), ("company", "Company", 170),
+            ("location", "Location", 180), ("posted", "Posted", 85), ("source", "Source", 120),
+            ("search", "Search", 160),
         ])
-        self.job_tree["displaycolumns"] = ("found", "title", "company", "location", "posted", "search")
+        self.job_tree.column("dot", anchor="center", stretch=False)
         self.job_tree.tag_configure("new", background="#dff0d8")
         scrollbar = ttk.Scrollbar(jobs, orient="vertical", command=self.job_tree.yview)
         self.job_tree.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
         self.job_tree.pack(fill="both", expand=True)
         self.job_tree.bind("<Double-1>", self.open_job)
+        self.job_tree.bind("<Button-1>", self.click_job, add=True)
+        self.job_tree.bind("<Delete>", lambda _e: self.delete_selected())
+        self.job_tree.bind("<Control-a>", lambda _e: self.select_all() or "break")
 
     @staticmethod
     def make_tree(parent, height, columns):
@@ -194,7 +229,7 @@ class JobsApp:
             pass
         return state
 
-    def save_state(self):
+    def save_state(self, _state=None):
         write_json(SEARCHES_FILE, [s.to_dict() for s in self.state.searches])
         write_json(STATE_FILE, self.state.globals_dict())
         save_seen(SEEN_FILE, self.state.seen)
@@ -209,25 +244,33 @@ class JobsApp:
         session = requests.Session()
         session.headers.update(HEADERS)
         read = page_reader(session)
+        http = sources.Http(requests.Session())  # the boards and sites: no LinkedIn headers or cookies
         self.publish(None)
         while True:
             now = time.time()
+            due = next_tick_at(self.state, now)
             try:
-                kind, arg = self.commands.get(timeout=max(0.0, next_tick_at(self.state, now) - now))
+                kind, arg = self.commands.get(timeout=max(0.0, due - now))
             except queue.Empty:
                 kind, arg = "timer", None
             force, prefer = kind != "timer", None
             if kind == "add":
                 self.state.searches.append(arg)
                 prefer = arg.label
-            elif kind == "delete":
-                self.state.searches = [s for s in self.state.searches if s.label not in arg]
+            elif kind in ("delete", "sources"):
+                if kind == "delete":
+                    self.state.searches = [s for s in self.state.searches if s.label not in arg]
+                else:
+                    self.state.remote_on, self.state.sites_on = arg["remote_on"], arg["sites_on"]
+                    self.state.jooble_key = arg["jooble_key"]
                 self.save_state()
                 self.publish(None)
                 continue
             messaging = self.settings["email_enabled"] or self.settings["whatsapp_enabled"]
             try:
-                result = tick(self.state, time.time(), read, force=force, prefer=prefer, messaging=messaging)
+                result = tick(self.state, time.time(), read, force=force, prefer=prefer, messaging=messaging,
+                              http=http, trigger=TRIGGERS[kind], due=due if kind == "timer" else 0.0,
+                              on_start=self.save_state, clock=time.time)
                 found_at = f"{datetime.now():%Y-%m-%d %H:%M}"
                 for label in dict.fromkeys(j["search"] for j in result.jobs):
                     append_csv(JOBS_FILE, [j for j in result.jobs if j["search"] == label], found_at, label)
@@ -237,26 +280,34 @@ class JobsApp:
             self.publish(result)
 
     def publish(self, result):
-        """Hand the window what a tick did and where every search stands (called on the worker)."""
-        rows = [(s.label, s.status, s.found) for s in self.state.searches]
-        self.done.put((result, rows, next_tick_at(self.state, time.time())))
+        """Hand the window what a tick did and where everything stands (called on the worker)."""
+        st = self.state
+        self.done.put((result, {
+            "rows": [(s.label, s.status, s.found) for s in st.searches],
+            "next_at": next_tick_at(st, time.time()), "rounds": [dict(r) for r in st.rounds],
+            "remote_status": st.remote_status, "site_status": dict(st.site_status), "remote_on": st.remote_on,
+            "sites_on": st.sites_on, "jooble_key": st.jooble_key,
+        }))
 
     def poll_results(self):
         while True:
             try:
-                result, rows, next_at = self.done.get_nowait()
+                result, snapshot = self.done.get_nowait()
             except queue.Empty:
                 break
-            for label, status, found in rows:
+            self.snapshot = snapshot
+            for label, status, found in snapshot["rows"]:
                 if self.search_tree.exists(label):
                     self.search_tree.set(label, "status", status)
                     self.search_tree.set(label, "found", found)
-            self.next_check_var.set(f"Next check: {clock_text(next_at)}")
+            self.next_check_var.set(f"Next check: {clock_text(snapshot['next_at'])}")
+            self.fill_rounds()
             if result is None:
                 continue
-            found_at = f"{datetime.now():%Y-%m-%d %H:%M}"
-            for job in reversed(result.jobs):  # results come newest first; keep that order on top
-                self.add_job_row(job, found_at, job["search"], new=True)
+            added = self.jobs.add(result.jobs, f"{datetime.now():%Y-%m-%d %H:%M}")
+            for job in reversed(added):  # results come newest first; keep that order on top
+                self.insert_job_row(job, 0)
+            self.update_count()
             self.message_var.set(f"{datetime.now():%H:%M} {result.message}")
             if result.jobs:
                 self.root.bell()
@@ -298,8 +349,9 @@ class JobsApp:
                              "location": str(self.search_tree.set(label, "location")),
                              "status": str(self.search_tree.set(label, "status")),
                              "found": int(self.search_tree.set(label, "found"))})
-        jobs = [{**self.job_data[iid], "new": self.job_tree.tag_has("new", iid)}
-                for iid in self.job_tree.get_children()[:300]]
+        jobs = [{"found": j["found_at"], "title": j["title"], "company": j["company"], "location": j["location"],
+                 "posted": j["posted"], "search": j["search"], "url": j["url"], "new": j["is_new"],
+                 "source": j.get("source", "LinkedIn")} for j in self.jobs.jobs[:300]]
         return {"searches": searches, "jobs": jobs,
                 "next_check": self.next_check_var.get(), "notify": self.notify_var.get()}
 
@@ -471,30 +523,158 @@ class JobsApp:
 
     # ---------- jobs list ----------
 
-    def add_job_row(self, job, found_at, search, new=False):
+    def render_jobs(self):
+        self.job_tree.delete(*self.job_tree.get_children())
+        for job in self.jobs.jobs:
+            self.insert_job_row(job, "end")
+        self.update_count()
+
+    def insert_job_row(self, job, index):
         if self.job_tree.exists(job["job_id"]):
             return
-        self.job_tree.insert("", 0, iid=job["job_id"], tags=("new",) if new else (), values=(
-            found_at, job["title"], job["company"], job["location"], job["posted"], search, job["url"]))
-        self.job_data[job["job_id"]] = {"found": found_at, "title": job["title"], "company": job["company"],
-                                        "location": job["location"], "posted": job["posted"],
-                                        "search": search, "url": job["url"]}
+        self.job_tree.insert("", index, iid=job["job_id"], tags=("new",) if job["is_new"] else (), values=(
+            NEW if job["is_new"] else READ, job["found_at"], job["title"], job["company"], job["location"],
+            job["posted"], job.get("source", "LinkedIn"), job["search"]))
 
-    def load_history(self):
-        """Show jobs found in earlier sessions (not highlighted)."""
-        repair_csv(JOBS_FILE)
-        try:
-            with JOBS_FILE.open(newline="", encoding="utf-8-sig") as f:
-                rows = list(csv.DictReader(f))[-HISTORY_ROWS:]
-        except FileNotFoundError:
+    def update_count(self):
+        new = sum(job["is_new"] for job in self.jobs.jobs)
+        self.count_var.set(f"{len(self.jobs.jobs)} jobs, {new} new")
+
+    def set_new(self, ids, is_new):
+        ids = {i for i in ids if self.job_tree.exists(i)}
+        if not ids:
             return
-        for row in rows:
-            self.add_job_row(row, row["found_at"][:16], row.get("search") or "")
+        self.jobs.set_new(ids, is_new)
+        for iid in ids:
+            self.job_tree.set(iid, "dot", NEW if is_new else READ)
+            self.job_tree.item(iid, tags=("new",) if is_new else ())
+        self.update_count()
+
+    def mark_selected(self, is_new):
+        self.set_new(self.job_tree.selection(), is_new)
+
+    def select_all(self):
+        self.job_tree.selection_set(self.job_tree.get_children())
+
+    def click_job(self, event):
+        """A click on the dot switches the job between new and read."""
+        row = self.job_tree.identify_row(event.y)
+        if row and self.job_tree.identify_column(event.x) == "#1":
+            self.set_new({row}, not self.job_tree.tag_has("new", row))
+            return "break"
+        return None
 
     def open_job(self, event):
         row = self.job_tree.identify_row(event.y)
-        if row:
-            webbrowser.open(self.job_tree.set(row, "url"))
+        if row and self.job_tree.identify_column(event.x) != "#1":
+            job = next((j for j in self.jobs.jobs if j["job_id"] == row), None)
+            if job:
+                webbrowser.open(job["url"])
+                self.set_new({row}, False)
+
+    def delete_selected(self):
+        """Delete the selected jobs, with Undo for a few seconds. They don't come back as new."""
+        ids = set(self.job_tree.selection())
+        if not ids:
+            return
+        removed = self.jobs.delete(ids)
+        self.job_tree.delete(*ids)
+        self.update_count()
+        self.undone = removed
+        self.undo_var.set(f"Deleted {len(removed)} job{'' if len(removed) == 1 else 's'}.")
+        self.undo_button.pack(side="left")
+        if self.undo_after:
+            self.root.after_cancel(self.undo_after)
+        self.undo_after = self.root.after(UNDO_SECONDS * 1000, self.hide_undo)
+
+    def undo_delete(self):
+        self.jobs.restore(self.undone)
+        self.render_jobs()
+        self.hide_undo()
+
+    def hide_undo(self):
+        self.undo_after = None
+        self.undo_var.set("")
+        self.undo_button.pack_forget()
+
+    # ---------- sources and recent checks ----------
+
+    def open_sources(self):
+        win = tk.Toplevel(self.root)
+        win.title("Job boards and job sites")
+        win.transient(self.root)
+        win.resizable(False, False)
+        win.grab_set()
+        frame = ttk.Frame(win, padding=14)
+        frame.pack(fill="both")
+        snap = self.snapshot
+        remote_on = tk.BooleanVar(value=snap["remote_on"])
+        sites_on = tk.BooleanVar(value=snap["sites_on"])
+        key = tk.StringVar(value=snap["jooble_key"])
+        names = ", ".join(b.name for b in sources.BOARDS[:-1]) + " and " + sources.BOARDS[-1].name
+
+        def hint(text, **pack):
+            ttk.Label(frame, text=text, foreground="#666", wraplength=460, justify="left").pack(
+                anchor="w", padx=(22, 0), **pack)
+
+        ttk.Checkbutton(frame, text="Remote job boards", variable=remote_on).pack(anchor="w")
+        hint(f"{names}: jobs with one of your positions in the title, open worldwide, to EMEA, the Middle "
+             "East or the GCC, or to the places in your searches. Each board is read only as often as its "
+             "terms allow, and each job names the board it came from.")
+        hint(snap["remote_status"] or "Not read yet.", pady=(4, 10))
+
+        ttk.Checkbutton(frame, text="Job sites", variable=sites_on).pack(anchor="w")
+        hint("ReliefWeb (UN and NGO jobs; no key) and Jooble (needs a free API key) look for your positions "
+             "in the places of your searches. Each is read at most hourly.")
+        row = ttk.Frame(frame)
+        row.pack(anchor="w", padx=(22, 0), pady=4)
+        ttk.Label(row, text="Jooble API key").pack(side="left")
+        ttk.Entry(row, textvariable=key, width=40, show="*").pack(side="left", padx=6)
+        link = ttk.Label(row, text="Get a key", foreground="#0645ad", cursor="hand2")
+        link.pack(side="left")
+        link.bind("<Button-1>", lambda _e: webbrowser.open(sources.JOOBLE_KEY_PAGE))
+        for site in (sources.RELIEFWEB, sources.JOOBLE):
+            hint(f"{site}: {snap['site_status'].get(site, 'Not read yet.')}")
+
+        def save():
+            self.commands.put(("sources", {"remote_on": remote_on.get(), "sites_on": sites_on.get(),
+                                           "jooble_key": key.get().strip()}))
+            win.destroy()
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(pady=(12, 0))
+        ttk.Button(buttons, text="Save", command=save).pack(side="left")
+        ttk.Button(buttons, text="Cancel", command=win.destroy).pack(side="left", padx=6)
+
+    def open_rounds(self):
+        if self.rounds_window and self.rounds_window.winfo_exists():
+            self.rounds_window.lift()
+            return
+        win = self.rounds_window = tk.Toplevel(self.root)
+        win.title("Recent checks")
+        win.geometry("980x420")
+        frame = ttk.Frame(win, padding=10)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, foreground="#555", wraplength=940, justify="left", text=(
+            "The last 100 checks: when each started, what started it, how long it took and what it found. "
+            "One shown as unfinished was cut short when the app closed; a scheduled one marked late started "
+            "a minute or more after it was due (the PC was asleep or busy).")).pack(anchor="w", pady=(0, 6))
+        self.rounds_tree = self.make_tree(frame, height=15, columns=[
+            ("started", "Started", 140), ("trigger", "Started by", 170), ("took", "Took", 80),
+            ("result", "Result", 560)])
+        self.rounds_tree.tag_configure("odd", foreground="#b00020")
+        self.rounds_tree.pack(fill="both", expand=True)
+        self.fill_rounds()
+
+    def fill_rounds(self):
+        if not (self.rounds_window and self.rounds_window.winfo_exists()):
+            return
+        tree = self.rounds_tree
+        tree.delete(*tree.get_children())
+        for round_ in self.snapshot["rounds"]:
+            started, trigger, took, result, late = describe_round(round_)
+            odd = late or took == "unfinished"
+            tree.insert("", "end", values=(started, trigger, took, result), tags=("odd",) if odd else ())
 
 
 def write_json(path, data):

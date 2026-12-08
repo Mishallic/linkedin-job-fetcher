@@ -5,6 +5,7 @@ searches.json
 checker_state.json
 seen_jobs.json
 jobs.csv
+jobs.json
 *.tmp
 
 # Python
